@@ -1,0 +1,24 @@
+[package]
+name = "nestrs-config"
+version = "0.2.1"
+edition = "2024"
+rust-version = "1.90"
+description = "ConfigModule and ConfigService for Nest Rust"
+license = "MIT"
+repository = "https://github.com/nestrust/nestrs-config"
+homepage = "https://github.com/nestrust/nestrs-config"
+documentation = "https://docs.rs/nestrs-config"
+readme = "README.md"
+
+[lib]
+name = "nest_config"
+path = "index.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["sync"] }
+thiserror = "2"
+indexmap = "2"
+dotenvy = "0.15"
+nest-core = { package = "nestrs-nest", path = "../nestrs-nest/packages/core", version = "0.2.1" }
+serde = "1"
+serde_json = "1"

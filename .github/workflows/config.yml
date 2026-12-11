@@ -1,0 +1,53 @@
+name: Config
+
+on:
+  push:
+    paths:
+      - ".github/workflows/config.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "**"
+      - "rust-toolchain.toml"
+  pull_request:
+    paths:
+      - ".github/workflows/config.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "**"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+
+jobs:
+  rust:
+    name: Rust config crate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy
+
+      - name: Check formatting
+        run: cargo fmt -p nestrs-config --check
+
+      - name: Run clippy default features
+        run: cargo clippy -p nestrs-config --all-targets -- -D warnings
+
+      - name: Run clippy all features
+        run: cargo clippy -p nestrs-config --all-targets --all-features -- -D warnings
+
+      - name: Run tests default features
+        run: cargo test -p nestrs-config
+
+      - name: Run tests all features
+        run: cargo test -p nestrs-config --all-features
+
+      - name: Build docs
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc -p nestrs-config --all-features --no-deps
+
+      - name: Package dry run
+        run: cargo publish -p nestrs-config --dry-run
