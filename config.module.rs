@@ -5,13 +5,63 @@ use nest_core::{
     injector::{
         instance_wrapper::{DependencySpec, InjectionToken, Instance, NativeConstructor, Provider},
         module::ProviderRegistration,
+        modules_container::ModulesContainer,
     },
-    interfaces::module_definition_interface::{ModuleDefinition, ModuleMetadata, NativeProvider},
+    interfaces::module_definition_interface::{
+        ModuleDefinition, ModuleMetadata, NativeModule, NativeProvider,
+    },
 };
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 #[derive(Default)]
 pub struct ConfigModule;
+
+// Export only the private host binding globally. Public ConfigService
+// visibility still follows ConfigModuleOptions::is_global for dynamic roots.
+#[derive(Default)]
+struct ConfigRootHostModule;
+struct ConfigRootService;
+
+impl NativeModule for ConfigModule {
+    fn definition() -> ModuleDefinition {
+        let mut module = ModuleMetadata::new::<Self>("ConfigModule");
+        let service = InjectionToken::of::<ConfigService>();
+        let binding = InjectionToken::of::<ConfigRootService>();
+        let container = InjectionToken::of::<Weak<ModulesContainer>>();
+        let provider = NativeProvider::new(ProviderRegistration::custom(
+            service.clone(),
+            "ConfigService",
+            Provider::Factory { inject: vec![binding.clone(), container.clone()] },
+        )).with_constructor(NativeConstructor::sync(
+            vec![DependencySpec::optional(binding.clone()), DependencySpec::required(container)],
+            move |args| {
+                let graph = args[1].as_ref()
+                    .and_then(|x| x.downcast_ref::<Weak<ModulesContainer>>())
+                    .and_then(Weak::upgrade)
+                    .ok_or("ConfigModule requires an active Nest application")?;
+                let _guard = graph.tryGraphRead()?;
+                let roots = graph.values().iter().filter(|module| {
+                    module.providers().into_iter().any(|(token, _)| token == binding)
+                }).count();
+                if roots > 1 {
+                    return Err("Bare ConfigModule has multiple configured roots; explicitly import the intended ConfigModule::for_root result".into());
+                }
+                match args[0].as_ref() {
+                    Some(value) => {
+                        let root = value.clone().downcast::<ConfigService>()
+                            .map_err(|_| "ConfigModule root provider returned the wrong type")?;
+                        Ok(root as Instance)
+                    }
+                    None if roots == 0 => Ok(Arc::new(ConfigService::default()) as Instance),
+                    None => Err("ConfigModule could not resolve its configured root".into()),
+                }
+            },
+        ));
+        module.providers.push(provider);
+        module.exports.push(service);
+        ModuleDefinition::static_module(module)
+    }
+}
 
 impl ConfigModule {
     pub fn for_root(
@@ -54,6 +104,16 @@ impl ConfigModule {
         let token = InjectionToken::of::<ConfigService>();
         let mut module = ModuleMetadata::new::<Self>("ConfigModule");
         module.global = global;
+        let mut host = ModuleMetadata::new::<ConfigRootHostModule>("ConfigRootHostModule");
+        host.global = true;
+        let root_token = InjectionToken::of::<ConfigRootService>();
+        host.providers.push(NativeProvider::value(
+            root_token.clone(),
+            "ConfigRootService",
+            service.clone(),
+        ));
+        host.exports.push(root_token);
+        module.imports.push(ModuleDefinition::dynamic_module(host));
         module.providers.push(NativeProvider::value(
             token.clone(),
             "ConfigService",
