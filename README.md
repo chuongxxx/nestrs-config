@@ -4,9 +4,6 @@ NestRS configuration backed by the NestRS dependency-injection container.
 Requires Rust 1.90 or newer. Use the crates.io package with
 `cargo add nestrs-config` and import it as `nest_config` in Rust.
 
-These examples target nestrs-config 0.2.2. For a development build before it is
-published, depend on this source checkout.
-
 ## Load configuration
 
 ```rust
@@ -114,3 +111,14 @@ python3 tests/nestjs-parity/check.py target/debug/examples/config-parity-probe
 The differential check boots real NestJS and Rust application contexts using
 the same dotenv fixture and compares ConfigService results. It expects the
 documented difference for process-wide dotenv assignments.
+
+## Releases
+
+After a version bump in `Cargo.toml` and `Cargo.lock`, merging to `main` runs
+CI before publishing the new version to crates.io. Only the upstream `main`
+can publish; an existing version is skipped. Maintainers can rerun the release
+from **Actions → Publish Config to crates.io → Run workflow**.
+
+The crate's Trusted Publishing entry must point to `nestrust/nestrs-config`,
+workflow `release.yml`, with the environment left blank. No long-lived token
+is needed.
