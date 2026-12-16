@@ -301,6 +301,9 @@ pub enum ConfigModuleError {
         #[source]
         source: dotenvy::Error,
     },
+    /// A dotenv value cannot be represented as an environment variable.
+    #[error("environment variable {key:?} in {path:?} contains a NUL character")]
+    EnvNul { path: PathBuf, key: String },
     /// Dotenv expansion failed.
     #[error("failed to expand env variables: {0}")]
     EnvExpand(#[from] ExpandError),
@@ -361,20 +364,60 @@ impl ConfigModule {
     pub fn resolve_root_configuration(
         options: &ConfigModuleOptions,
     ) -> Result<ResolvedConfigModule, ConfigModuleError> {
-        let env_file_paths = Self::env_file_paths(options.env_file_path.as_ref())?;
-        let mut env_config = if options.ignore_env_file {
+        let (paths, files) = Self::resolve_env_files(options)?;
+        Self::resolve_root_with_files(options, paths, files)
+    }
+
+    fn resolve_env_files(
+        options: &ConfigModuleOptions,
+    ) -> Result<(Vec<PathBuf>, ConfigObject), ConfigModuleError> {
+        let paths = Self::env_file_paths(options.env_file_path.as_ref())?;
+        let files = if options.ignore_env_file {
             ConfigObject::new()
         } else {
             Self::load_env_file(
-                &env_file_paths,
+                &paths,
                 options.parser.as_ref(),
                 options.expand_variables,
                 options.expand_variable_options.clone(),
             )?
         };
+        Ok((paths, files))
+    }
 
+    fn resolve_root_with_files(
+        options: &ConfigModuleOptions,
+        env_file_paths: Vec<PathBuf>,
+        env_config: ConfigObject,
+    ) -> Result<ResolvedConfigModule, ConfigModuleError> {
+        let input = Self::validation_input(options, env_config);
+        let (env_config, validation_performed) = Self::validate_input(options, input)?;
+
+        let mut loaded_config = Value::Object(Map::new());
+        for registration in &options.load {
+            let partial = Value::Object((registration.factory)());
+            Self::merge_partial_value(&mut loaded_config, partial, Some(&registration.token));
+        }
+
+        Ok(ResolvedConfigModule {
+            env_file_paths,
+            env_config,
+            loaded_config,
+            validation_performed,
+        })
+    }
+
+    fn validation_input(
+        options: &ConfigModuleOptions,
+        mut env_config: ConfigObject,
+    ) -> ConfigObject {
         if !options.ignore_env_vars && options.validate_predefined != Some(false) {
-            let process_env = Self::process_env_object();
+            let mut process_env = Self::process_env_object();
+            if options.expand_variables {
+                process_env.retain(|key, value| {
+                    !env_config.contains_key(key) || value.as_str() != Some("")
+                });
+            }
             env_config = if options.override_existing {
                 merge_objects(process_env, env_config)
             } else {
@@ -382,6 +425,13 @@ impl ConfigModule {
             };
         }
 
+        env_config
+    }
+
+    fn validate_input(
+        options: &ConfigModuleOptions,
+        mut env_config: ConfigObject,
+    ) -> Result<(ConfigObject, bool), ConfigModuleError> {
         let mut validation_performed = false;
         if let Some(validate) = &options.validate {
             env_config = validate(env_config)?;
@@ -405,18 +455,7 @@ impl ConfigModule {
             validation_performed = true;
         }
 
-        let mut loaded_config = Value::Object(Map::new());
-        for registration in &options.load {
-            let partial = Value::Object((registration.factory)());
-            Self::merge_partial_value(&mut loaded_config, partial, Some(&registration.token));
-        }
-
-        Ok(ResolvedConfigModule {
-            env_file_paths,
-            env_config,
-            loaded_config,
-            validation_performed,
-        })
+        Ok((env_config, validation_performed))
     }
 
     /// Builds a `ConfigService` configured the same way as the upstream
@@ -437,6 +476,180 @@ impl ConfigModule {
         options.skip_process_env = true;
         let resolved = Self::resolve_root_configuration(&options)?;
         Self::config_service_from_resolved(&options, &resolved)
+    }
+
+    /// Native DI path. Model bootstrap env assignments in the service, not by
+    /// mutating the global process environment from a safe API.
+    pub(crate) fn create_native_service(
+        options: &ConfigModuleOptions,
+    ) -> Result<ConfigService, ConfigModuleError> {
+        let paths = Self::env_file_paths(options.env_file_path.as_ref())?;
+        let (raw, files) = Self::load_native_env_files(options, &paths)?;
+        let (env_config, validation_performed) =
+            Self::validate_input(options, Self::validation_input(options, files.clone()))?;
+        Self::finish_native_service(options, paths, raw, files, env_config, validation_performed)
+    }
+
+    pub(crate) async fn create_native_service_async<F, Fut>(
+        options: &ConfigModuleOptions,
+        validate: F,
+    ) -> Result<ConfigService, ConfigModuleError>
+    where
+        F: FnOnce(ConfigObject) -> Fut,
+        Fut: Future<Output = Result<ConfigObject, ConfigModuleError>>,
+    {
+        if options.validate.is_some()
+            || options.validation_schema.is_some()
+            || options.validation_schema_adapter.is_some()
+        {
+            return Err(ConfigModuleError::Validation(
+                "provide one validator: async callback or synchronous options".to_string(),
+            ));
+        }
+        let paths = Self::env_file_paths(options.env_file_path.as_ref())?;
+        let (raw, files) = Self::load_native_env_files(options, &paths)?;
+        let input = Self::validation_input(options, files.clone());
+        let env_config = validate(input).await?;
+        Self::finish_native_service(options, paths, raw, files, env_config, true)
+    }
+
+    fn finish_native_service(
+        options: &ConfigModuleOptions,
+        env_file_paths: Vec<PathBuf>,
+        raw: types::ConfigObject,
+        files: ConfigObject,
+        env_config: ConfigObject,
+        validation_performed: bool,
+    ) -> Result<ConfigService, ConfigModuleError> {
+        let replace_empty = options.expand_variables;
+        let mut native = ResolvedConfigModule {
+            env_file_paths,
+            env_config,
+            validation_performed,
+            loaded_config: Value::Object(Map::new()),
+        };
+        let assignments = if native.validation_performed {
+            &native.env_config
+        } else {
+            &files
+        };
+        let mut overlay: ConfigObject = assignments
+            .iter()
+            .filter_map(|(key, value)| {
+                env_value_to_string(value).map(|value| (key.clone(), Value::String(value)))
+            })
+            .collect();
+        // These are the bootstrap assignments NestJS would make to process.env.
+        overlay.retain(|key, _| {
+            options.override_existing
+                || env::var_os(key).is_none_or(|seen| replace_empty && seen.is_empty())
+        });
+        let validates_predefined =
+            !options.ignore_env_vars && options.validate_predefined != Some(false);
+
+        if native.validation_performed {
+            let validated = &mut native.env_config;
+            validated.retain(|key, _| {
+                validates_predefined
+                    || options.override_existing
+                    || options.skip_process_env
+                    || env::var_os(key).is_none_or(|seen| replace_empty && seen.is_empty())
+                    || files
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|input| env::var(key).is_ok_and(|seen| seen == input))
+            });
+        } else {
+            // The .env layer is only the values Node would have assigned at
+            // bootstrap; never turn predefined env into frozen internal config.
+            native.env_config.clear();
+        }
+        let mut service = Self::config_service_from_resolved(options, &native)?;
+        service.set_process_overlay(overlay, options.override_existing, replace_empty);
+        let expansion_base = options
+            .expand_variable_options
+            .as_ref()
+            .and_then(|options| options.process_env.clone())
+            .map(|mut env| {
+                if options.expand_variables {
+                    env.extend(files.iter().filter_map(|(key, value)| {
+                        env_value_to_string(value).map(|value| (key.clone(), value))
+                    }));
+                }
+                env
+            });
+        service.set_native_file_config(raw, options.override_existing, expansion_base);
+        ENV_VARIABLES_LOADED.store(true, Ordering::SeqCst);
+        Ok(service)
+    }
+
+    fn load_native_env_files(
+        options: &ConfigModuleOptions,
+        paths: &[PathBuf],
+    ) -> Result<(types::ConfigObject, ConfigObject), ConfigModuleError> {
+        use indexmap::IndexMap;
+
+        let mut files = IndexMap::new();
+        if options.ignore_env_file {
+            return Ok((IndexMap::new(), ConfigObject::new()));
+        }
+        for path in paths {
+            let bytes = match fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(ConfigModuleError::EnvFileRead {
+                        path: path.clone(),
+                        source,
+                    });
+                }
+            };
+            let parsed = match options.parser.as_ref() {
+                Some(parser) => parser(&bytes),
+                None => parse_dotenv_literals(&bytes)
+                    .into_iter()
+                    .map(|(key, value)| (key, Value::String(value)))
+                    .collect(),
+            };
+            for (key, value) in parsed {
+                if key == "__proto__" || files.contains_key(&key) {
+                    continue;
+                }
+                if value.as_str().is_some_and(|value| value.contains('\0')) {
+                    return Err(ConfigModuleError::EnvNul {
+                        path: path.clone(),
+                        key,
+                    });
+                }
+                files.insert(key, value);
+            }
+        }
+        let raw = files.clone();
+        if options.expand_variables {
+            let candidates = files
+                .iter()
+                .filter_map(|(key, value)| {
+                    env_value_to_string(value).map(|value| (key.clone(), value))
+                })
+                .collect::<EnvMap>();
+            let mut expand = options.expand_variable_options.clone().unwrap_or_default();
+            let target = expand.process_env.get_or_insert_with(|| {
+                env::vars_os()
+                    .filter_map(|(key, value)| {
+                        Some((key.into_string().ok()?, value.into_string().ok()?))
+                    })
+                    .collect()
+            });
+            if options.override_existing {
+                for key in candidates.keys() {
+                    target.remove(key);
+                }
+            }
+            for (key, value) in expand_variables_with_options(&candidates, expand)? {
+                files.insert(key, Value::String(value));
+            }
+        }
+        Ok((raw, files.into_iter().collect()))
     }
 
     fn config_service_from_resolved(
@@ -615,8 +828,13 @@ impl ConfigModule {
     }
 
     fn process_env_object() -> ConfigObject {
-        env::vars()
-            .map(|(key, value)| (key, Value::String(value)))
+        env::vars_os()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.into_string().ok()?,
+                    Value::String(value.into_string().ok()?),
+                ))
+            })
             .collect()
     }
 
@@ -718,6 +936,39 @@ fn parse_env_file(
                 source,
             }),
     }
+}
+
+// Parse the dotenv grammar without shell-style substitution. NestJS only
+// enables interpolation at the module layer, after reading all files.
+fn parse_dotenv_literals(bytes: &[u8]) -> EnvMap {
+    static ENTRY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?m)^[\t ]*(?:export[\t ]+)?([A-Za-z0-9_.-]+)(?:[\t ]*=[\t ]*|:[\t ]+)(?:('(?:\\'|[^'])*'|"(?:\\"|[^"])*"|`(?:\\`|[^`])*`|[^#\n]*))?[\t ]*(?:#[^\n]*)?$"#,
+        ).expect("dotenv entry pattern is valid")
+    });
+    let decoded = String::from_utf8_lossy(bytes);
+    let decoded = decoded
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut values = EnvMap::new();
+    for entry in ENTRY.captures_iter(&decoded) {
+        let key = entry[1].to_owned();
+        let literal = entry.get(2).map_or("", |value| value.as_str().trim());
+        let value = match literal.as_bytes() {
+            [quote @ (b'\'' | b'"' | b'`'), .., last] if quote == last => {
+                let unquoted = &literal[1..literal.len() - 1];
+                if *quote == b'"' {
+                    unquoted.replace(r"\n", "\n").replace(r"\r", "\r")
+                } else {
+                    unquoted.to_owned()
+                }
+            }
+            _ => literal.to_owned(),
+        };
+        values.insert(key, value);
+    }
+    values
 }
 
 fn parse_raw_env_map(path: &Path) -> Result<EnvMap, ConfigModuleError> {
