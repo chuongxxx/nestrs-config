@@ -122,3 +122,15 @@ from **Actions → Publish Config to crates.io → Run workflow**.
 The crate's Trusted Publishing entry must point to `nestrust/nestrs-config`,
 workflow `release.yml`, with the environment left blank. No long-lived token
 is needed.
+
+### Import ConfigModule by type
+
+A feature can use `#[Module(imports = [ConfigModule])]` and inject
+`Arc<ConfigService>` in its constructor. With one configured root, this
+returns that application's existing service, even if the root did not
+export ConfigService globally. Without a configured root, the static module
+supplies an application-local default service (no `.env` auto-loading).
+Keep `for_root` / `for_root_async` to configure the root and `for_feature`
+to register a namespace. An application with multiple scoped configuration
+roots should import the desired configured root explicitly instead of using
+a bare import to select between them.
