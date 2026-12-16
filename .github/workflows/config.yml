@@ -33,21 +33,31 @@ jobs:
         run: cargo fmt -p nestrs-config --check
 
       - name: Run clippy default features
-        run: cargo clippy -p nestrs-config --all-targets -- -D warnings
+        run: cargo clippy --locked -p nestrs-config --all-targets -- -D warnings
 
       - name: Run clippy all features
-        run: cargo clippy -p nestrs-config --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked -p nestrs-config --all-targets --all-features -- -D warnings
 
       - name: Run tests default features
-        run: cargo test -p nestrs-config
+        run: cargo test --locked -p nestrs-config
 
       - name: Run tests all features
-        run: cargo test -p nestrs-config --all-features
+        run: cargo test --locked -p nestrs-config --all-features
+
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: '24'
+
+      - name: Compare with official NestJS Config
+        run: |
+          npm ci --ignore-scripts --prefix tests/nestjs-parity
+          cargo build --locked --example config-parity-probe
+          python3 tests/nestjs-parity/check.py target/debug/examples/config-parity-probe
 
       - name: Build docs
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc -p nestrs-config --all-features --no-deps
+        run: cargo doc --locked -p nestrs-config --all-features --no-deps
 
       - name: Package dry run
         run: cargo publish -p nestrs-config --dry-run
