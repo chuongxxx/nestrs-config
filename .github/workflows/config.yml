@@ -1,13 +1,7 @@
 name: Config
 
 on:
-  push:
-    paths:
-      - ".github/workflows/config.yml"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "**"
-      - "rust-toolchain.toml"
+  workflow_call:
   pull_request:
     paths:
       - ".github/workflows/config.yml"
@@ -60,4 +54,4 @@ jobs:
         run: cargo doc --locked -p nestrs-config --all-features --no-deps
 
       - name: Package dry run
-        run: cargo publish -p nestrs-config --dry-run
+        run: cargo publish --locked -p nestrs-config --dry-run

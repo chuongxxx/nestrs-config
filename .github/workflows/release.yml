@@ -1,0 +1,59 @@
+name: Publish Config to crates.io
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-io-config-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    if: github.repository == 'nestrust/nestrs-config' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/config.yml
+
+  publish:
+    needs: checks
+    if: github.repository == 'nestrust/nestrs-config' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RUSTUP_TOOLCHAIN: '1.90.0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.90.0 --profile minimal
+      - name: Check whether this version exists
+        id: registry
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -er '.packages[] | select(.name == "nestrs-config") | .version')
+          index=$(curl --fail --silent --show-error --retry 3 --max-time 20 \
+            -H 'User-Agent: nestrs-config-release (github.com/nestrust/nestrs-config)' \
+            https://index.crates.io/ne/st/nestrs-config)
+          state=$(jq -rs --arg v "$version" 'map(select(.vers == $v)) | if length == 0 then "new" elif any(.[]; .yanked) then "yanked" else "published" end' <<< "$index")
+          echo "nestrs-config $version: $state"
+          if [[ "$state" == yanked ]]; then
+            echo "::error::That version is yanked; bump the Cargo.toml version."
+            exit 1
+          fi
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+      - id: crates-io
+        if: steps.registry.outputs.state == 'new'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish nestrs-config
+        if: steps.registry.outputs.state == 'new'
+        run: cargo publish --locked -p nestrs-config
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
